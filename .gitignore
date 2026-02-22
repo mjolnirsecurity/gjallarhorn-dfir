@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Extraction output directories
+GJALLARHORN_*/
+
+# Sensitive config (users should copy config.py and fill in credentials)
+# config.py is tracked with empty placeholders
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Original archive
+files.zip
