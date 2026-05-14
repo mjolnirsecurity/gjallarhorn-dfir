@@ -36,8 +36,10 @@ Author: Mjolnir Security Inc.
 
 import argparse
 import getpass
+import html as html_module
 import json
 import os
+import re
 import sys
 import time
 import hashlib
@@ -1001,6 +1003,209 @@ class M365LogExtractor:
         self.save_json("30_security_groups.json", data, "directory")
 
     # ─────────────────────────────────────────────────────────
+    # HTML Report
+    # ─────────────────────────────────────────────────────────
+    def generate_html_report(self) -> Path:
+        """Generate a self-contained HTML extraction report for case documentation."""
+        manifest = self.manifest
+        report_path = self.output_dir / "GJALLARHORN_REPORT.html"
+
+        def esc(v):
+            return html_module.escape(str(v))
+
+        total_records = sum(e["record_count"] for e in manifest["extractions"].values())
+        total_size = sum(e["file_size_bytes"] for e in manifest["extractions"].values())
+        duration = manifest.get("extraction_duration_seconds", 0)
+
+        _CAT_COLORS = {
+            "tenant": "#4FC3F7", "sign-in": "#81C784", "audit": "#FFD54F",
+            "unified-audit": "#FFB74D", "identity-protection": "#EF5350",
+            "policies": "#CE93D8", "applications": "#4DB6AC", "rbac": "#F48FB1",
+            "directory": "#80DEEA", "user-investigation": "#FFCC02",
+            "security": "#FF7043", "governance": "#A5D6A7", "general": "#B0BEC5",
+        }
+
+        def badge(cat):
+            c = _CAT_COLORS.get(cat, "#B0BEC5")
+            return (f'<span class="badge" style="background:{c}1a;color:{c};'
+                    f'border:1px solid {c}40">{esc(cat)}</span>')
+
+        def fmt_size(b):
+            return f"{b/1024:.1f} KB" if b < 1_048_576 else f"{b/1_048_576:.1f} MB"
+
+        # --- file rows ---
+        file_rows = []
+        for fname, info in sorted(manifest["extractions"].items()):
+            h = info["sha256"]
+            file_rows.append(
+                f"<tr>"
+                f"<td class='fn'>{esc(fname)}</td>"
+                f"<td>{badge(info['category'])}</td>"
+                f"<td class='num'>{info['record_count']:,}</td>"
+                f"<td class='num'>{fmt_size(info['file_size_bytes'])}</td>"
+                f"<td class='hash'>{h[:16]}…{h[-8:]}</td>"
+                f"<td class='ts'>{esc(info['extracted_at'][:19])}Z</td>"
+                f"</tr>"
+            )
+
+        # --- category summary rows ---
+        cats: dict = {}
+        for info in manifest["extractions"].values():
+            c = info["category"]
+            cats.setdefault(c, {"files": 0, "records": 0, "size": 0})
+            cats[c]["files"] += 1
+            cats[c]["records"] += info["record_count"]
+            cats[c]["size"] += info["file_size_bytes"]
+
+        cat_rows = [
+            f"<tr><td>{badge(c)}</td>"
+            f"<td class='num'>{s['files']}</td>"
+            f"<td class='num'>{s['records']:,}</td>"
+            f"<td class='num'>{fmt_size(s['size'])}</td></tr>"
+            for c, s in sorted(cats.items())
+        ]
+
+        # --- chain-of-custody rows ---
+        coc_rows = [
+            f"<tr><td class='fn'>{esc(fn)}</td>"
+            f"<td class='hash full'>{esc(info['sha256'])}</td>"
+            f"<td class='num'>{info['record_count']:,}</td></tr>"
+            for fn, info in sorted(manifest["extractions"].items())
+        ]
+
+        generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+        html_content = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GJALLARHORN Report &mdash; {esc(manifest.get("tenant_id","Unknown Tenant"))}</title>
+<style>
+:root{{--bg:#0d1117;--bg2:#161b22;--bg3:#21262d;--bd:#30363d;--tx:#e6edf3;--tx2:#8b949e;
+  --cy:#58a6ff;--gr:#3fb950;--yl:#d29922;--rd:#f85149;--pu:#bc8cff}}
+*{{box-sizing:border-box;margin:0;padding:0}}
+body{{background:var(--bg);color:var(--tx);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-size:14px;line-height:1.6}}
+a{{color:var(--cy);text-decoration:none}}
+.wrap{{max-width:1400px;margin:0 auto;padding:24px}}
+.hdr{{text-align:center;padding:44px 20px 36px;border-bottom:1px solid var(--bd);margin-bottom:28px}}
+.hdr h1{{font-size:3em;color:var(--cy);letter-spacing:.18em;font-weight:700;font-family:monospace}}
+.hdr .sub{{color:var(--tx2);margin-top:8px;font-size:1.05em}}
+.hdr .tag{{color:var(--cy);opacity:.65;font-style:italic;margin-top:4px}}
+.sec{{background:var(--bg2);border:1px solid var(--bd);border-radius:8px;margin-bottom:22px;overflow:hidden}}
+.sec-hdr{{background:var(--bg3);padding:12px 18px;border-bottom:1px solid var(--bd);display:flex;align-items:center;gap:8px}}
+.sec-hdr h2{{font-size:.8em;font-weight:600;text-transform:uppercase;letter-spacing:.1em;color:var(--tx2)}}
+.sec-hdr .ic{{color:var(--cy)}}
+.body{{padding:18px}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:14px}}
+.card{{background:var(--bg3);border:1px solid var(--bd);border-radius:6px;padding:14px 16px}}
+.card .lbl{{color:var(--tx2);font-size:.7em;text-transform:uppercase;letter-spacing:.1em;margin-bottom:5px}}
+.card .val{{font-family:monospace;word-break:break-all}}
+.card .val.hi{{color:var(--cy)}}
+.stats{{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:14px}}
+.stat{{background:var(--bg3);border:1px solid var(--bd);border-radius:6px;padding:16px;text-align:center}}
+.stat .sv{{font-size:2em;font-weight:700;color:var(--cy);font-family:monospace}}
+.stat .sl{{color:var(--tx2);font-size:.75em;margin-top:3px;text-transform:uppercase;letter-spacing:.07em}}
+table{{width:100%;border-collapse:collapse}}
+th{{background:var(--bg3);color:var(--tx2);font-size:.7em;text-transform:uppercase;letter-spacing:.08em;padding:9px 12px;text-align:left;border-bottom:1px solid var(--bd)}}
+td{{padding:9px 12px;border-bottom:1px solid var(--bd);vertical-align:middle}}
+tr:last-child td{{border-bottom:none}}
+tr:hover td{{background:var(--bg3)}}
+.fn{{font-family:monospace;font-size:.85em;color:var(--cy)}}
+.hash{{font-family:monospace;font-size:.78em;color:var(--tx2)}}
+.hash.full{{font-size:.72em;word-break:break-all}}
+.num{{text-align:right;font-family:monospace}}
+.ts{{font-family:monospace;font-size:.78em;color:var(--tx2)}}
+.badge{{display:inline-block;padding:2px 8px;border-radius:12px;font-size:.72em;font-weight:500;white-space:nowrap}}
+.ftr{{text-align:center;padding:22px;color:var(--tx2);border-top:1px solid var(--bd);font-size:.82em}}
+@media(max-width:640px){{.grid{{grid-template-columns:1fr}}.stats{{grid-template-columns:repeat(2,1fr)}}}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<div class="hdr">
+  <h1>&#9889; GJALLARHORN</h1>
+  <div class="sub">M365 DFIR Log Extraction Report &mdash; v{esc(VERSION)}</div>
+  <div class="tag">Mjolnir Security Inc. &mdash; &#8220;The horn that sounds across all worlds&#8221;</div>
+</div>
+
+<div class="sec">
+  <div class="sec-hdr"><span class="ic">&#9658;</span><h2>Extraction Metadata</h2></div>
+  <div class="body">
+    <div class="grid">
+      <div class="card"><div class="lbl">Tenant ID</div><div class="val hi">{esc(manifest.get("tenant_id","N/A"))}</div></div>
+      <div class="card"><div class="lbl">Auth Mode</div><div class="val">{esc(manifest.get("auth_mode","N/A"))}</div></div>
+      <div class="card"><div class="lbl">Date Range Start</div><div class="val">{esc(manifest["date_range"]["start"])}</div></div>
+      <div class="card"><div class="lbl">Date Range End</div><div class="val">{esc(manifest["date_range"]["end"])}</div></div>
+      <div class="card"><div class="lbl">Extraction Started</div><div class="val">{esc(manifest.get("extraction_time","N/A")[:19])}Z</div></div>
+      <div class="card"><div class="lbl">Extraction Completed</div><div class="val">{esc(str(manifest.get("completed_at","N/A"))[:19])}Z</div></div>
+      <div class="card"><div class="lbl">Tool Version</div><div class="val">{esc(manifest.get("version",VERSION))}</div></div>
+      <div class="card"><div class="lbl">Output Directory</div><div class="val">{esc(str(self.output_dir))}</div></div>
+    </div>
+  </div>
+</div>
+
+<div class="sec">
+  <div class="sec-hdr"><span class="ic">&#9658;</span><h2>Extraction Statistics</h2></div>
+  <div class="body">
+    <div class="stats">
+      <div class="stat"><div class="sv">{total_records:,}</div><div class="sl">Total Records</div></div>
+      <div class="stat"><div class="sv">{fmt_size(total_size)}</div><div class="sl">Total Data Size</div></div>
+      <div class="stat"><div class="sv">{len(manifest["extractions"])}</div><div class="sl">Files Extracted</div></div>
+      <div class="stat"><div class="sv">{manifest.get("api_requests_made",0):,}</div><div class="sl">API Requests</div></div>
+      <div class="stat"><div class="sv">{manifest.get("throttle_events",0)}</div><div class="sl">Throttle Events</div></div>
+      <div class="stat"><div class="sv">{duration:.0f}s</div><div class="sl">Duration</div></div>
+    </div>
+  </div>
+</div>
+
+<div class="sec">
+  <div class="sec-hdr"><span class="ic">&#9658;</span><h2>Category Breakdown</h2></div>
+  <div class="body" style="padding:0">
+    <table>
+      <thead><tr><th>Category</th><th>Files</th><th>Records</th><th>Size</th></tr></thead>
+      <tbody>{"".join(cat_rows)}</tbody>
+    </table>
+  </div>
+</div>
+
+<div class="sec">
+  <div class="sec-hdr"><span class="ic">&#9658;</span><h2>Extracted Files</h2></div>
+  <div class="body" style="padding:0">
+    <table>
+      <thead><tr><th>Filename</th><th>Category</th><th>Records</th><th>Size</th><th>SHA256 (preview)</th><th>Extracted At</th></tr></thead>
+      <tbody>{"".join(file_rows)}</tbody>
+    </table>
+  </div>
+</div>
+
+<div class="sec">
+  <div class="sec-hdr"><span class="ic">&#9658;</span><h2>Chain of Custody &mdash; Full SHA256 Hashes</h2></div>
+  <div class="body" style="padding:0">
+    <table>
+      <thead><tr><th>Filename</th><th>SHA256</th><th>Records</th></tr></thead>
+      <tbody>{"".join(coc_rows)}</tbody>
+    </table>
+  </div>
+</div>
+
+<div class="ftr">
+  <p>Generated by <strong>GJALLARHORN v{esc(VERSION)}</strong> &mdash; Mjolnir Security Inc.</p>
+  <p style="margin-top:4px">Report generated {esc(generated_at)}</p>
+</div>
+
+</div>
+</body>
+</html>"""
+
+        with open(report_path, "w", encoding="utf-8") as f:
+            f.write(html_content)
+
+        logger.info(f"  ✓ HTML report saved → {report_path}")
+        return report_path
+
+    # ─────────────────────────────────────────────────────────
     # Manifest & Summary
     # ─────────────────────────────────────────────────────────
     def save_manifest(self):
@@ -1061,6 +1266,116 @@ class M365LogExtractor:
         logger.info(f"  Throttle Events: {self.client.throttle_count}")
         logger.info(f"  Output Directory: {self.output_dir}")
         logger.info("═" * 60)
+
+
+# ══════════════════════════════════════════════════════════════════
+# Interactive Credential Setup
+# ══════════════════════════════════════════════════════════════════
+
+_AUTH_MODES = {
+    "1": ("device_code",        "Interactive browser/device auth (recommended for DFIR)"),
+    "2": ("client_credentials", "App-only with client secret (automation/CI)"),
+    "3": ("ropc",               "Username + password, no MFA (Global Admin accounts)"),
+}
+
+
+def _save_config_values():
+    """Persist TENANT_ID, CLIENT_ID, AUTH_MODE, and USERNAME back into config.py."""
+    config_path = Path(__file__).parent / "config.py"
+    try:
+        content = config_path.read_text(encoding="utf-8")
+        for key, value in [
+            ("TENANT_ID", config.TENANT_ID),
+            ("CLIENT_ID", config.CLIENT_ID),
+            ("AUTH_MODE", config.AUTH_MODE),
+            ("USERNAME", config.USERNAME or ""),
+        ]:
+            content = re.sub(
+                rf'^({re.escape(key)}\s*=\s*)"[^"]*"',
+                f'\\1"{value}"',
+                content,
+                flags=re.MULTILINE,
+            )
+        config_path.write_text(content, encoding="utf-8")
+        logger.info("  ✓ Non-sensitive credentials saved to config.py")
+    except Exception as exc:
+        logger.warning(f"Could not save config.py: {exc}")
+
+
+def interactive_credential_setup():
+    """
+    Interactive wizard that collects Entra ID credentials from the operator.
+    Called automatically when TENANT_ID/CLIENT_ID are absent, or explicitly
+    via the --setup CLI flag.
+    """
+    if RICH_AVAILABLE:
+        console.print(Panel(
+            "[yellow]No credentials found in config.py[/]\n"
+            "[white]Enter your Microsoft Entra ID app registration details.[/]\n"
+            "[dim]Tip: set [bold]GJALLARHORN_CLIENT_SECRET[/] env var to avoid "
+            "storing secrets on disk.[/]",
+            title="[bold cyan]Interactive Credential Setup[/]",
+            border_style="yellow",
+            padding=(1, 2),
+        ))
+    else:
+        print("\n" + "=" * 60)
+        print("INTERACTIVE CREDENTIAL SETUP")
+        print("=" * 60)
+        print("Enter your Microsoft Entra ID credentials.")
+
+    # --- Auth mode ---
+    print("\nAuthentication Mode:")
+    for key, (mode, desc) in _AUTH_MODES.items():
+        marker = " [current]" if mode == config.AUTH_MODE else ""
+        print(f"  {key}. {mode:<22} {desc}{marker}")
+
+    while True:
+        choice = input(f"\nSelect mode [1/2/3] (default: 1): ").strip() or "1"
+        if choice in _AUTH_MODES:
+            config.AUTH_MODE = _AUTH_MODES[choice][0]
+            break
+        print("  Please enter 1, 2, or 3.")
+
+    # --- Tenant ID ---
+    print()
+    while True:
+        val = input("Tenant ID (GUID or domain, e.g. contoso.onmicrosoft.com): ").strip()
+        if val:
+            config.TENANT_ID = val
+            break
+        print("  Tenant ID is required.")
+
+    # --- Client ID ---
+    while True:
+        val = input("Client ID (App Registration Application ID):               ").strip()
+        if val:
+            config.CLIENT_ID = val
+            break
+        print("  Client ID is required.")
+
+    # --- Mode-specific fields ---
+    if config.AUTH_MODE == "client_credentials":
+        config.CLIENT_SECRET = getpass.getpass("Client Secret:                                            ")
+        if not config.CLIENT_SECRET:
+            logger.error("Client Secret is required for client_credentials flow.")
+            sys.exit(1)
+    elif config.AUTH_MODE == "ropc":
+        print()
+        while True:
+            val = input("Username (Global Admin UPN, e.g. admin@contoso.com):    ").strip()
+            if val:
+                config.USERNAME = val
+                break
+            print("  Username is required for ROPC flow.")
+
+    # --- Optional: persist non-sensitive values ---
+    print()
+    save = input("Save Tenant ID, Client ID, Auth Mode to config.py? [y/N]: ").strip().lower()
+    if save == "y":
+        _save_config_values()
+        print("  NOTE: Client Secret is never written to disk. "
+              "Use the GJALLARHORN_CLIENT_SECRET environment variable.")
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -1130,6 +1445,11 @@ Examples:
 
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose/debug logging")
 
+    parser.add_argument("--no-html-report", action="store_true",
+                        help="Skip generating the HTML extraction report")
+    parser.add_argument("--setup", action="store_true",
+                        help="Run the interactive credential setup wizard before extracting")
+
     return parser.parse_args()
 
 
@@ -1168,10 +1488,23 @@ def main():
     if args.users:
         config.TARGET_USERS = args.users
 
-    # ─── Validate config ──────────────────────────────────
+    # ─── Interactive credential setup ────────────────────
+    # Triggered explicitly via --setup, or automatically when credentials are absent.
+    if args.setup:
+        interactive_credential_setup()
+    elif not config.TENANT_ID or not config.CLIENT_ID:
+        if sys.stdin.isatty():
+            logger.warning("Credentials not found in config.py — launching interactive setup.")
+            interactive_credential_setup()
+        else:
+            logger.error("TENANT_ID and CLIENT_ID are required.")
+            logger.error("Set them in config.py or pass via --tenant-id / --client-id, "
+                         "or run interactively to use the setup wizard.")
+            sys.exit(1)
+
+    # ─── Final credential validation ─────────────────────
     if not config.TENANT_ID or not config.CLIENT_ID:
-        logger.error("TENANT_ID and CLIENT_ID are required.")
-        logger.error("Set them in config.py or pass via --tenant-id and --client-id")
+        logger.error("Credentials still incomplete after setup. Aborting.")
         sys.exit(1)
 
     if config.AUTH_MODE == "client_credentials" and not config.CLIENT_SECRET:
@@ -1334,15 +1667,25 @@ def main():
     extractor.save_manifest()
     extractor.print_summary()
 
+    # ─── HTML Report ──────────────────────────────────────
+    report_path = None
+    if not args.no_html_report:
+        report_path = extractor.generate_html_report()
+
     logger.info(f"\nExtraction completed in {extraction_time:.1f} seconds")
     logger.info(f"All logs saved to: {output_dir}")
 
     if RICH_AVAILABLE:
-        console.print(Panel(
+        body = (
             f"[green]Extraction complete![/]\n"
-            f"[white]Output:[/] {output_dir}\n"
-            f"[white]Duration:[/] {extraction_time:.1f}s\n"
-            f"[white]API Calls:[/] {client.request_count:,}",
+            f"[white]Output:[/]    {output_dir}\n"
+            f"[white]Duration:[/]  {extraction_time:.1f}s\n"
+            f"[white]API Calls:[/] {client.request_count:,}"
+        )
+        if report_path:
+            body += f"\n[white]HTML Report:[/] {report_path}"
+        console.print(Panel(
+            body,
             title=f"[bold cyan]{TOOL_NAME}[/]",
             border_style="green",
         ))
